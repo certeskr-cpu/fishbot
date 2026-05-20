@@ -2,22 +2,38 @@ import os
 import logging
 import requests
 from datetime import datetime
+from geopy.geocoders import Nominatim
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 
-# Настройка логирования
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     level=logging.INFO
 )
 
-# --- НАСТРОЙКИ (ЗАМЕНИТЕ НА СВОИ ДАННЫЕ) ---
-# Ваш username в Telegram (без @) для кнопки связи
-DEV_USERNAME = "MyFishingDev"   # <-- ВСТАВЬТЕ СВОЙ USERNAME
-# ---------------------------------------------
+# ========== НАСТРОЙКИ (ЗАМЕНИ НА СВОИ ДАННЫЕ) ==========
+# Твой username в Telegram (без @) для кнопки связи
+DEV_USERNAME = "MyFishingDev"
+# ========================================================
 
-# --- ФУНКЦИИ ДЛЯ РАСЧЁТА ПРОГНОЗА ---
+# --- ИНИЦИАЛИЗАЦИЯ ГЕОКОДЕРА (преобразует название города в координаты) ---
+geolocator = Nominatim(user_agent="fishing_forecast_bot")
+
+# --- ФУНКЦИЯ ДЛЯ ПОЛУЧЕНИЯ КООРДИНАТ ПО НАЗВАНИЮ ГОРОДА ---
+async def get_coordinates(city_name: str):
+    """Возвращает (широта, долгота) для указанного города или None, если город не найден"""
+    try:
+        location = geolocator.geocode(city_name, language="ru")
+        if location:
+            return location.latitude, location.longitude
+        return None, None
+    except Exception as e:
+        logging.error(f"Ошибка геокодинга: {e}")
+        return None, None
+
+# --- ОСТАЛЬНЫЕ ФУНКЦИИ (фаза луны, прогноз, погода) ---
 def get_moon_phase():
+    # Формула фазы луны: метод для расчета на основе даты, полученный на предыдущих шагах
     today = datetime.now()
     diff = (today - datetime(2000, 1, 6)).days
     phase = diff % 29.53
@@ -41,24 +57,25 @@ def get_moon_phase():
 def calculate_bite_forecast(temp, pressure_hpa, wind_speed, moon_phase):
     pressure_mm = pressure_hpa * 0.75006
     score = 50
-    # Давление
+
     if 740 <= pressure_mm <= 760:
         score += 15
     elif pressure_mm < 730 or pressure_mm > 770:
         score -= 15
-    # Температура
+
     if 15 <= temp <= 25:
         score += 10
     elif temp < 5 or temp > 30:
         score -= 10
-    # Ветер
+
     if wind_speed < 2:
         score += 5
     elif wind_speed > 10:
         score -= 10
-    # Луна
+
     if "Новолуние" in moon_phase or "Полнолуние" in moon_phase:
         score += 5
+
     return max(0, min(100, score))
 
 def get_weather(lat, lon):
@@ -93,10 +110,9 @@ def get_weather(lat, lon):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🐟 Привет! Я бот для прогноза клёва.\n\n"
-        "Просто отправь мне координаты места в формате:\n"
-        "`широта, долгота`\n\n"
-        "Например: `55.75, 37.62`\n"
-        "Я пришлю прогноз клёва на сегодня.",
+        "Просто отправь мне название города (на русском или английском).\n"
+        "Например: `Новокузнецк` или `Moscow`\n"
+        "Я сам найду его координаты и пришлю прогноз клёва на сегодня.",
         parse_mode="Markdown"
     )
 
@@ -115,26 +131,24 @@ async def support_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-async def handle_coordinates(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    # Пробуем распарсить координаты
-    parts = text.split(',')
-    if len(parts) != 2:
-        await update.message.reply_text(
-            "❌ Не распознано. Введите координаты в формате:\n"
-            "`широта, долгота`\n"
-            "Например: `55.75, 37.62`",
-            parse_mode="Markdown"
-        )
-        return
-    try:
-        lat = float(parts[0].strip())
-        lon = float(parts[1].strip())
-    except ValueError:
-        await update.message.reply_text("❌ Ошибка: координаты должны быть числами.")
+async def handle_city(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    city_name = update.message.text.strip()
+    if not city_name:
+        await update.message.reply_text("Пожалуйста, напиши название города.")
         return
 
-    await update.message.reply_text("🔍 Получаю прогноз погоды...")
+    # Сообщаем пользователю, что начали поиск
+    await update.message.reply_text(f"🔍 Ищу город {city_name}...")
+
+    # Получаем координаты города через геокодер
+    lat, lon = await get_coordinates(city_name)
+    if lat is None or lon is None:
+        await update.message.reply_text(
+            f"❌ Не удалось найти город «{city_name}». Попробуйте написать название на другом языке или уточнить."
+        )
+        return
+
+    await update.message.reply_text(f"📍 Город найден! Теперь получаю прогноз погоды...")
     temp, pressure, wind = get_weather(lat, lon)
     if temp is None:
         await update.message.reply_text("❌ Не удалось получить данные о погоде. Попробуйте позже.")
@@ -143,7 +157,7 @@ async def handle_coordinates(update: Update, context: ContextTypes.DEFAULT_TYPE)
     moon_phase = get_moon_phase()
     bite_score = calculate_bite_forecast(temp, pressure, wind, moon_phase)
 
-    # Оценка
+    # Оценка клёва
     if bite_score >= 80:
         rating = "🔥 Отличный клёв! Самое время на рыбалку!"
     elif bite_score >= 60:
@@ -157,7 +171,7 @@ async def handle_coordinates(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     pressure_mm = pressure * 0.75006
     answer = (
-        f"📍 **Прогноз для вашего места:**\n\n"
+        f"📍 **Прогноз для города {city_name}**\n\n"
         f"🌡 Температура: {temp:.1f}°C\n"
         f"📈 Давление: {pressure:.0f} гПа ({pressure_mm:.0f} мм рт. ст.)\n"
         f"💨 Ветер: {wind:.1f} м/с\n"
@@ -172,11 +186,11 @@ def main():
     token = os.getenv('BOT_TOKEN')
     if not token:
         raise ValueError("BOT_TOKEN не задан!")
-    
+
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("support", support_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_coordinates))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_city))
 
     print("Бот запущен и готов к работе...")
     app.run_polling()
